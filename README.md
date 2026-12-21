@@ -3,7 +3,7 @@
 Discord voice calls and message notifications **inside Wii U games**. An [Aroma](https://aroma.foryour.cafe/) (WUPS) plugin, and the companion of
 DiiscordU: there is no login screen, it uses the account DiiscordU already saved.
 
-**Status: 1.0.0-beta.** Tested on one console, mainly in Mario Kart 8.
+**Status: 1.0.0-beta.** Tested on one console, mainly in Mario Kart 8, could crash your console or behave weirdly in some applications.
 
 > **Read this first.** Discord's Terms of Service do not allow third-party clients for user accounts. Using this can get an account
 > limited or banned. Use a throw-away account.
@@ -63,10 +63,25 @@ removed and Discord ids shortened. Read it before posting anyway: error texts an
 - Stage channels are listen-only.
 - It reads the console's OTP (through libmocha) to decrypt DiiscordU's saved login, as DiiscordU does.
 
+## AI assistance
+This project was heavily AI-assisted. I made it because I wanted to call my friends while playing Mario Kart together. I am not a professional: most of the code was written by AI, while I made the design and architecture decisions.
+
 ## How it saves RAM
 Lists are one menu line you step through, loaded only when looked at. Discord's large login payload is scanned as a stream instead of being
 parsed into memory. Call buffers are allocated on joining and freed on leaving. Video is left out of requests.
 
+## Third-party code
+The repository includes my AudioBridge project in `audiobridge/`. A built `diiscordu_voice.wps` also links code from DiiscordU's vendor tree and from the toolchain.
+
+| Component | Licence |
+|---|---|
+| Mbed TLS | Apache-2.0 or GPL-2.0-or-later |
+| Opus | BSD 3-clause |
+| mlspp | BSD 2-clause |
+| libdave (Discord) | MIT |
+| WebRTC AECM | BSD 3-clause |
+| nlohmann/json | MIT |
+| zlib, wut, WiiUPluginSystem, libmocha, libnotifications | see each project |
+
 ## Licence
-[GPL-3.0](LICENSE), the same as DiiscordU, which follows Tricord. Third-party code is listed in [THIRD_PARTY.md](THIRD_PARTY.md).
-The released `.wps` is built from this repository plus DiiscordU's sources with the patches in `patches/`.
+[GPL-3.0](LICENSE), the same as DiiscordU, which follows Tricord. The released `.wps` is built from this repository plus DiiscordU's sources with the patches in `patches/`.
