@@ -1,6 +1,4 @@
 
-# WARNING README AND CODE ARE CURRENTLY A FEW DAYS OUT OF DATE, I JUST NOTICED AND TONORROW IT WILL BE FIXED
-
 # DiiscordU Voice
 
 Discord voice calls and message notifications **inside Wii U games**. An [Aroma](https://aroma.foryour.cafe/) (WUPS) plugin, and the companion of
