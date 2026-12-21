@@ -1,0 +1,324 @@
+diff -ruN a/src/voice/config.h b/src/voice/config.h
+--- a/src/voice/config.h	2026-12-15 15:48:52.782524824 +0100
++++ b/src/voice/config.h	2026-12-15 15:48:52.816810607 +0100
+@@ -14,7 +14,11 @@
+ constexpr int kPlayFrame = kPlayRate * kFrameMs / 1000;       // 960 samples per channel
+ constexpr uint32_t kRtpTicksPerFrame = 48000 * kFrameMs / 1000;   // 960: the RTP timestamp step
+ 
++#ifdef DCU_VOICE_LEAN   // set by the Wii U plugin build (-DDCU_VOICE_LEAN): fewer simultaneous speakers = 33 KB less per speaker
++constexpr int kMaxSpeakers = 5;
++#else
+ constexpr int kMaxSpeakers = 8;                          // people mixed at once (more talk -> the quietest are dropped)
++#endif
+ constexpr int kJitterSlots = 16;                         // packets held per speaker, power of two
+ constexpr int kJitterPrefill = 1;                        // the shallowest a speaker's buffer gets (20 ms; the speaker cushion adds its own 20 ms); it deepens with the measured jitter
+ constexpr int kJitterAdaptMax = 6;                       // ... up to 120 ms on a normal connection (bad connection mode: see Engine::setBadNetwork)
+diff -ruN a/src/voice/engine.cpp b/src/voice/engine.cpp
+--- a/src/voice/engine.cpp	2026-12-15 15:48:52.784159898 +0100
++++ b/src/voice/engine.cpp	2026-12-15 15:48:52.817959547 +0100
+@@ -32,14 +32,28 @@
+     conv_.configure(micRate_, kEncodeRate);
+ }
+ 
++void Engine::release() {
++#ifdef DCU_VOICE_LEAN
++    if (active_) end();
++    delete h_;
++    h_ = nullptr;
++#endif
++}
++
+ bool Engine::begin() {
+     if (active_) end();
+-    if ((size_t)opus_encoder_get_size(1) > sizeof(encMem_) || (size_t)opus_decoder_get_size(1) > kOpusDecoderBytes) {
++#ifdef DCU_VOICE_LEAN
++    if (!h_) {
++        h_ = new (std::nothrow) Heavy();
++        if (!h_) { dcu::logf("[Voice] not enough memory for the voice engine (%zu bytes)", sizeof(Heavy)); return false; }
++    }
++#endif
++    if ((size_t)opus_encoder_get_size(1) > sizeof(h_->encMem) || (size_t)opus_decoder_get_size(1) > kOpusDecoderBytes) {
+         dcu::logf("[Voice] Opus state needs %d / %d bytes, more than the %zu / %zu reserved", opus_encoder_get_size(1),
+-                  opus_decoder_get_size(1), sizeof(encMem_), kOpusDecoderBytes);
++                  opus_decoder_get_size(1), sizeof(h_->encMem), kOpusDecoderBytes);
+         return false;
+     }
+-    enc_ = (OpusEncoder*)encMem_;
++    enc_ = (OpusEncoder*)h_->encMem;
+     if (opus_encoder_init(enc_, kEncodeRate, 1, OPUS_APPLICATION_VOIP) != OPUS_OK) return false;
+     opus_encoder_ctl(enc_, OPUS_SET_BITRATE(32000));
+     opus_encoder_ctl(enc_, OPUS_SET_COMPLEXITY(5));
+@@ -47,9 +61,9 @@
+     opus_encoder_ctl(enc_, OPUS_SET_INBAND_FEC(1));
+     opus_encoder_ctl(enc_, OPUS_SET_PACKET_LOSS_PERC(10));
+     opus_encoder_ctl(enc_, OPUS_SET_DTX(0));
+-    for (Speaker& s : speakers_) { s.used = false; s.ssrc = 0; s.dec = nullptr; s.jitter.reset(); }
+-    mic_.skip(mic_.size());
+-    spk_.skip(spk_.size());
++    for (Speaker& s : h_->speakers) { s.used = false; s.ssrc = 0; s.dec = nullptr; s.jitter.reset(); }
++    h_->mic.skip(h_->mic.size());
++    h_->spk.skip(h_->spk.size());
+     inPos_ = inLen_ = accN_ = 0;
+     holdFrames_ = 0;
+     transmitting_ = false;
+@@ -69,7 +83,7 @@
+     active_ = false;
+     aec_.stop();
+     enc_ = nullptr;
+-    for (Speaker& s : speakers_) { s.used = false; s.ssrc = 0; s.dec = nullptr; }
++    if (h_) for (Speaker& s : h_->speakers) { s.used = false; s.ssrc = 0; s.dec = nullptr; }
+ }
+ 
+ void Engine::setMicRate(double hz) {
+@@ -94,11 +108,11 @@
+     }
+     // A stalled media thread leaves the ring full of old audio: keep only the newest 120 ms.
+     const size_t keep = (size_t)(micRate_ * 0.12);
+-    if (mic_.size() > keep * 2) { mic_.skip(mic_.size() - keep); micOverruns_++; inPos_ = inLen_ = 0; }
++    if (h_->mic.size() > keep * 2) { h_->mic.skip(h_->mic.size() - keep); micOverruns_++; inPos_ = inLen_ = 0; }
+ 
+     while (accN_ < (size_t)kEncodeFrame) {
+         if (inPos_ >= inLen_) {
+-            inLen_ = mic_.read(inBuf_, sizeof(inBuf_) / sizeof(inBuf_[0]));
++            inLen_ = h_->mic.read(inBuf_, sizeof(inBuf_) / sizeof(inBuf_[0]));
+             inPos_ = 0;
+             if (inLen_ == 0) return Capture::None;
+         }
+@@ -118,7 +132,7 @@
+     micRawLevel_ = rawPeak * 100 / 32768;
+ 
+     // The frame is complete: echo-cancel, gain, meter, gate.
+-    aec_.setDelayMs(devLatencyMs_ + (int)(spk_.size() / 2 * 1000 / kPlayRate));
++    aec_.setDelayMs(devLatencyMs_ + (int)(h_->spk.size() / 2 * 1000 / kPlayRate));
+     aec_.process(acc_, kEncodeFrame);
+     const int gain = micGain_;
+     int peak = 0;
+@@ -144,15 +158,17 @@
+ // ------------------------------------------------------------------------------------------------ playback
+ 
+ Engine::Speaker* Engine::findSpeaker(uint32_t ssrc) {
+-    for (Speaker& s : speakers_)
++    if (!h_) return nullptr;
++    for (Speaker& s : h_->speakers)
+         if (s.used && s.ssrc.load() == ssrc) return &s;
+     return nullptr;
+ }
+ 
+ Engine::Speaker* Engine::allocSpeaker(uint32_t ssrc) {
+     Speaker* slot = nullptr;
+-    for (Speaker& s : speakers_) if (!s.used) { slot = &s; break; }
+-    if (!slot) for (Speaker& s : speakers_) if (!s.jitter.active()) { slot = &s; break; }   // evict one that has gone quiet
++    if (!h_) return nullptr;
++    for (Speaker& s : h_->speakers) if (!s.used) { slot = &s; break; }
++    if (!slot) for (Speaker& s : h_->speakers) if (!s.jitter.active()) { slot = &s; break; }   // evict one that has gone quiet
+     if (!slot) return nullptr;
+     slot->dec = (OpusDecoder*)slot->mem;
+     if (opus_decoder_init(slot->dec, kPlayRate, 1) != OPUS_OK) return nullptr;
+@@ -183,30 +199,32 @@
+ }
+ 
+ void Engine::pushExternal(uint32_t ssrc, uint16_t seq, const uint8_t* opus, size_t len) {
+-    if (!active_ || !opus || len == 0 || len > sizeof(ExtPacket::data)) return;
++    if (!h_ || !active_ || !opus || len == 0 || len > sizeof(ExtPacket::data)) return;
+     std::lock_guard<std::mutex> l(extMu_);
+     if (extCount_ >= kExtQueue) return;   // the call is not ticking (or far behind): better late than never means dropping
+-    ExtPacket& p = ext_[(extHead_ + extCount_) % kExtQueue];
++    ExtPacket& p = h_->ext[(extHead_ + extCount_) % kExtQueue];
+     p.ssrc = ssrc; p.seq = seq; p.len = (uint16_t)len; p.drop = false;
+     memcpy(p.data, opus, len);
+     extCount_++;
+ }
+ 
+ void Engine::dropExternal(uint32_t ssrc) {
++    if (!h_) return;
+     std::lock_guard<std::mutex> l(extMu_);
+     if (extCount_ >= kExtQueue) return;
+-    ExtPacket& p = ext_[(extHead_ + extCount_) % kExtQueue];
++    ExtPacket& p = h_->ext[(extHead_ + extCount_) % kExtQueue];
+     p.ssrc = ssrc; p.len = 0; p.drop = true;
+     extCount_++;
+ }
+ 
+ void Engine::drainExternal() {
++    if (!h_) return;
+     for (;;) {
+         ExtPacket p;
+         {
+             std::lock_guard<std::mutex> l(extMu_);
+             if (extCount_ == 0) return;
+-            p = ext_[extHead_];
++            p = h_->ext[extHead_];
+             extHead_ = (extHead_ + 1) % kExtQueue;
+             extCount_--;
+         }
+@@ -221,7 +239,7 @@
+     const bool bad = badNet_.load();
+     memset(mix_, 0, sizeof(mix_));
+     bool any = false;
+-    for (Speaker& s : speakers_) {
++    for (Speaker& s : h_->speakers) {
+         if (!s.used) continue;
+         if (bad) s.jitter.setLimits(kJitterBadMin, kJitterBadMax);
+         else s.jitter.setLimits(kJitterPrefill, kJitterAdaptMax);
+@@ -259,21 +277,22 @@
+     if (silent) { spkStreaming_ = false; return; }      // the speaker callback fills zeros by itself
+     spkStreaming_ = true;
+ 
+-    if (spk_.size() > kSpeakerHighWater * 2) { spk_.skip(kPlayFrame * 2 * 2); spkOverflows_++; }   // the speaker clock is slower than ours: catch up
++    if (h_->spk.size() > kSpeakerHighWater * 2) { h_->spk.skip(kPlayFrame * 2 * 2); spkOverflows_++; }   // the speaker clock is slower than ours: catch up
+     int16_t* const stereo = stereoOut_;
+     for (int i = 0; i < kPlayFrame; i++) {
+         const int16_t v = clip16(mix_[i] * vol / 100);
+         stereo[2 * i] = v;
+         stereo[2 * i + 1] = v;
+     }
+-    if (spk_.write(stereo, kPlayFrame * 2) < (size_t)kPlayFrame * 2) spkOverflows_++;
++    if (h_->spk.write(stereo, kPlayFrame * 2) < (size_t)kPlayFrame * 2) spkOverflows_++;
+ }
+ 
+ size_t Engine::pullPlayback(int16_t* stereo, size_t frames) {
+     size_t got = 0;
+-    if (!spkPrimed_ && spk_.size() >= (size_t)cushion_.load() * kPlayFrame * 2) spkPrimed_ = true;
++    if (!h_) { memset(stereo, 0, frames * 2 * sizeof(int16_t)); return 0; }   // lean build: no call running
++    if (!spkPrimed_ && h_->spk.size() >= (size_t)cushion_.load() * kPlayFrame * 2) spkPrimed_ = true;
+     if (spkPrimed_) {
+-        got = spk_.read(stereo, frames * 2) / 2;
++        got = h_->spk.read(stereo, frames * 2) / 2;
+         if (got < frames) {
+             // The ring ran dry in the middle of playing: a gap. Wait for the cushion to refill (half a block of audio followed by
+             // silence, over and over, is what sounds robotic) and, if it keeps happening, make the cushion deeper.
+@@ -299,7 +318,8 @@
+ }
+ 
+ bool Engine::isSpeaking(uint32_t ssrc, uint32_t nowMs) const {
+-    for (const Speaker& s : speakers_)
++    if (!h_) return false;
++    for (const Speaker& s : h_->speakers)
+         if (s.ssrc.load() == ssrc && s.used) return (uint32_t)(nowMs - s.lastVoiceMs.load()) < kSpeakingHoldMs;
+     return false;
+ }
+diff -ruN a/src/voice/engine.h b/src/voice/engine.h
+--- a/src/voice/engine.h	2026-12-15 15:48:52.785681247 +0100
++++ b/src/voice/engine.h	2026-12-15 15:48:52.817694664 +0100
+@@ -6,12 +6,18 @@
+ // encoder and kMaxSpeakers decoders (caller-supplied state memory, so Opus itself never mallocs), the jitter buffers, every
+ // scratch buffer. begin()/end() only reset state. Nothing on the audio path allocates, so a call of any length cannot leak.
+ //
++// LEAN BUILD (-DDCU_VOICE_LEAN, used by the Wii U plugin, which sits in RAM inside every game and the Wii U Menu): the big buffers
++// (~330 KB: Opus encoder + decoders, jitter buffers, both rings, the external queue) are NOT part of the static object. begin()
++// allocates them (false if there is no memory), release() frees them. Call release() only when nothing uses the Engine any more (the
++// media thread and the audio device are stopped). Without the macro nothing changes: they stay inline and release() does nothing.
++//
+ // THREADS: begin/end/set* from the control thread; nextCapture/pushPacket/playbackTick from the ONE media thread; the mic ring's
+ // producer is the platform mic thread; pullPlayback is the speaker callback. All cross-thread values are 32-bit atomics.
+ #pragma once
+ #include <atomic>
+ #include <cstdint>
+ #include <mutex>
++#include <new>
+ 
+ #include "config.h"
+ #include "echo_canceller.h"
+@@ -34,13 +40,14 @@
+     enum class Capture { None, Silent, Voice };
+ 
+     Engine();
+-    bool begin();                 // false: Opus state would not fit / init failed
++    bool begin();                 // false: Opus state would not fit / init failed / (lean build) out of memory
+     void end();
++    void release();               // lean build: free the big buffers (calls end() first). Otherwise a no-op.
+     bool active() const { return active_.load(); }
+ 
+     // ---- platform side
+     void setMicRate(double hz);                         // what the mic really delivers (measured by the driver)
+-    SpscRing<int16_t, kMicRingSamples>& micRing() { return mic_; }
++    SpscRing<int16_t, kMicRingSamples>& micRing() { return h_->mic; }   // lean build: valid from begin() to release() (check active())
+     size_t pullPlayback(int16_t* stereo, size_t frames);
+     // The speaker side keeps a cushion: output starts (and restarts after a gap) only once `cushionFrames()` ticks of audio are in the
+     // ring, so a tick that runs a few ms late finds audio still queued instead of a gap. It deepens by itself after repeated gaps.
+@@ -96,6 +103,26 @@
+         Jitter jitter;
+         alignas(16) uint8_t mem[kOpusDecoderBytes];
+     };
++    struct ExtPacket { uint32_t ssrc = 0; uint16_t seq = 0; uint16_t len = 0; bool drop = false; uint8_t data[400]; };
++#ifdef DCU_VOICE_LEAN
++    static constexpr int kExtQueue = 8;     // plugin: no Go Live streams, so this is only ever a trickle
++#else
++    static constexpr int kExtQueue = 48;
++#endif
++    // Everything big, in one block so the lean build can allocate and free it as a unit.
++    struct Heavy {
++        SpscRing<int16_t, kMicRingSamples> mic;
++        SpscRing<int16_t, kSpeakerRingFrames * 2> spk;
++        alignas(16) uint8_t encMem[kOpusEncoderBytes];
++        ExtPacket ext[kExtQueue];
++        Speaker speakers[kMaxSpeakers];
++    };
++#ifdef DCU_VOICE_LEAN
++    Heavy* h_ = nullptr;
++#else
++    Heavy heavy_;
++    Heavy* h_ = &heavy_;
++#endif
+     Speaker* findSpeaker(uint32_t ssrc);
+     Speaker* allocSpeaker(uint32_t ssrc);
+ 
+@@ -110,7 +137,6 @@
+     std::atomic<uint32_t> micRateGen_{0};
+ 
+     // mic path
+-    SpscRing<int16_t, kMicRingSamples> mic_;
+     RateConverter conv_;
+     uint32_t seenRateGen_ = 0;
+     int16_t inBuf_[256];
+@@ -120,19 +146,13 @@
+     int holdFrames_ = 0;
+     EchoCanceller aec_;
+     OpusEncoder* enc_ = nullptr;
+-    alignas(16) uint8_t encMem_[kOpusEncoderBytes];
+ 
+     // sound from other connections (pushExternal): a short queue, drained by the media thread
+-    struct ExtPacket { uint32_t ssrc = 0; uint16_t seq = 0; uint16_t len = 0; bool drop = false; uint8_t data[400]; };
+-    static constexpr int kExtQueue = 48;
+     std::mutex extMu_;
+-    ExtPacket ext_[kExtQueue];
+     int extHead_ = 0, extCount_ = 0;
+     void drainExternal();
+ 
+     // playback path
+-    Speaker speakers_[kMaxSpeakers];
+-    SpscRing<int16_t, kSpeakerRingFrames * 2> spk_;
+     std::atomic<int> cushion_{kCushionMin};          // ticks of audio to hold before (re)starting the output
+     std::atomic<bool> spkStreaming_{false};          // the last tick wrote audio: a dry ring now is a gap, not just the end of speech
+     bool spkPrimed_ = false;                         // speaker thread only
+diff -ruN a/src/voice/voice_client.cpp b/src/voice/voice_client.cpp
+--- a/src/voice/voice_client.cpp	2026-12-15 23:06:14.674022898 +0100
++++ b/src/voice/voice_client.cpp	2026-12-15 23:06:14.687697212 +0100
+@@ -19,9 +19,25 @@
+ namespace {
+ constexpr int kJoinTimeoutMs = 20000;
+ constexpr int kMaxInvalidRetries = 3;
+-constexpr uint32_t kMediaStackBytes = 512 * 1024;    // Opus encode + decode use a lot of stack
++// Thread stacks. The Wii U plugin (-DDCU_VOICE_LEAN) runs inside a game, where RAM is scarce, so it asks for smaller ones; override with
++// -DDCU_VOICE_MEDIA_STACK_KB=.. / -DDCU_VOICE_CONTROL_STACK_KB=.. (raise them if a call crashes right after joining).
++#ifndef DCU_VOICE_MEDIA_STACK_KB
++#ifdef DCU_VOICE_LEAN
++#define DCU_VOICE_MEDIA_STACK_KB 256
++#else
++#define DCU_VOICE_MEDIA_STACK_KB 512
++#endif
++#endif
++#ifndef DCU_VOICE_CONTROL_STACK_KB
++#ifdef DCU_VOICE_LEAN
++#define DCU_VOICE_CONTROL_STACK_KB 512
++#else
++#define DCU_VOICE_CONTROL_STACK_KB 768
++#endif
++#endif
++constexpr uint32_t kMediaStackBytes = DCU_VOICE_MEDIA_STACK_KB * 1024;    // Opus encode + decode use a lot of stack
+ constexpr uint8_t kVideoPayloadType = 103, kVideoRtxPayloadType = 104;   // what selectProtocol announces for H.264 and its retransmissions
+-constexpr uint32_t kControlStackBytes = 768 * 1024;
++constexpr uint32_t kControlStackBytes = DCU_VOICE_CONTROL_STACK_KB * 1024;
+ 
+ // Native Discord UDP RTP extension IDs (voice protocol v8). Video packets need a
+ // playout-delay element and the RID that was offered in Identify.
