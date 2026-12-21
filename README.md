@@ -17,7 +17,7 @@ DiiscordU: there is no login screen, it uses the account DiiscordU already saved
 ## Requirements
 - A Wii U running Aroma.
 - DiiscordU, signed in once.
-- The **AudioBridge** module (`homebrew_audiobridge.wms`).
+- The [**AudioBridge**](https://github.com/antu2010/WiiU-AudioBridge) module (`homebrew_audiobridge.wms`).
 - The **NotificationModule** (`NotificationModule.wms`) for popups.
 
 ## Install
